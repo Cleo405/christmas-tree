@@ -1,0 +1,5 @@
+# Python 3.9 - 3.12 (MediaPipe has no wheels for 3.13+ yet)
+mediapipe==0.10.21
+opencv-python
+pygame
+numpy<2
