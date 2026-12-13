@@ -7,15 +7,17 @@ point cloud, rotated and projected with numpy, z-buffered onto a grid of
 character cells and drawn as coloured glyphs with pygame. A webcam + MediaPipe
 hand tracker (running in a background thread) drives the scene:
 
-  index + thumb out, other fingers curled ("pinch pose")   gap = growth
-  move one hand left / right                                spin the tree
-  move one hand up / down                                   tilt the camera
-  open palm                                                 burst into particles + blizzard
-  fist                                                      pull it back together
-  two hands apart / together                                zoom in / out
+  right hand, pointing: draw circles                        the tree turns with the finger
+  right fist, moved up / down                               tilt the camera
+  left hand, thumb-index gap ("pinch pose")                 growth
+  left open palm / left fist                                burst into particles / pull back together
+  left peace sign, held for a moment                        switch style
+  both fists, apart / together                              zoom in / out
 
-Keyboard: arrows (grow / spin), W/S tilt, +/- zoom, SPACE burst, A auto-spin,
-P camera preview, G glow, H help, R reset, ESC quit. Mouse drag rotates,
+Two styles: "ascii" (characters, this file) and "neon" (neon_style.py).
+
+Keyboard: T or 1/2 style, arrows (grow / spin), W/S tilt, +/- zoom, SPACE burst, A auto-spin,
+P camera preview, G glow, H help, X swap hands, R reset, ESC quit. Mouse drag rotates,
 wheel zooms.
 """
 from __future__ import annotations
@@ -27,6 +29,8 @@ import time
 
 import numpy as np
 import pygame
+
+from neon_style import NeonStyle
 
 TAU = 2 * math.pi
 rng = np.random.default_rng(12)
@@ -576,20 +580,77 @@ def analyse_hand(p, aspect):
     ext = {f: r > 1.2 for f, r in ratio.items()}
     pinch = float(np.linalg.norm(q[4] - q[8]) / size)
     n_ext = sum(ext.values())
+    # thumb resting on the curled fingers = pointing; thumb out = pinch pose
+    thumb_tucked = min(np.linalg.norm(q[4] - q[i]) for i in (5, 6, 9, 10, 11, 14, 15)) / size < 0.42
     if not (ext["middle"] or ext["ring"] or ext["pinky"]) and ratio["index"] > 1.05:
-        gesture = "pinch"
+        gesture = "point" if thumb_tucked and pinch > 0.5 and ratio["index"] > 1.22 else "pinch"
     elif n_ext == 0:
         gesture = "fist"
     elif n_ext == 4 and pinch > 0.45:
         gesture = "open"
+    elif ext["index"] and ext["middle"] and not (ext["ring"] or ext["pinky"]):
+        gesture = "peace"
     else:
         gesture = "other"
     center = q[[0, 5, 9, 13, 17]].mean(0)
-    return {"gesture": gesture, "pinch": pinch, "center": center / [aspect, 1.0], "center_a": center}
+    return {"gesture": gesture, "pinch": pinch, "center": center / [aspect, 1.0], "center_a": center,
+            "tip": q[8], "size": size}
+
+
+class HandRoles:
+    """Decides which hand is the left and which the right, and sticks to it.
+
+    The detector names each hand afresh in every picture and sometimes gets it
+    wrong, so each hand is followed by position and its names are put to a vote.
+    """
+
+    KEEP = 0.6          # seconds a lost hand is remembered
+
+    def __init__(self, swap=False):
+        self.swap = swap
+        self.tracks = []
+
+    def __call__(self, hands, now):
+        """hands: dicts with center_a, size, label, score. Returns them with "side" set."""
+        # the detector sometimes reports one hand twice, on top of itself
+        kept = []
+        for h in sorted(hands, key=lambda h: -h["score"]):
+            if all(np.linalg.norm(h["center_a"] - k["center_a"]) > 0.6 * max(h["size"], k["size"]) for k in kept):
+                kept.append(h)
+        self.tracks = [tr for tr in self.tracks if now - tr["seen"] < self.KEEP]
+        pairs = sorted(((float(np.linalg.norm(h["center_a"] - tr["pos"])), i, j)
+                        for i, h in enumerate(kept) for j, tr in enumerate(self.tracks)))
+        owner = {}
+        for d, i, j in pairs:
+            if d < 0.35 and i not in owner and j not in owner.values():
+                owner[i] = j
+        for i, h in enumerate(kept):
+            if i in owner:
+                tr = self.tracks[owner[i]]
+            else:
+                tr = {"vote": 0.0, "side": None}
+                self.tracks.append(tr)
+            tr["pos"], tr["seen"] = h["center_a"], now
+            tr["vote"] = float(np.clip(tr["vote"] + (h["score"] if h["label"] == "Right" else -h["score"]), -12, 12))
+            h["track"] = tr
+        for h in kept:
+            tr = h["track"]
+            named = "right" if tr["vote"] > 0 else "left"
+            if abs(tr["vote"]) >= (2 if tr["side"] is None else 8) and tr["side"] != named:
+                wrong = lambda o: abs(o["vote"]) >= 8 and (o["vote"] > 0) != (o["side"] == "right")
+                taken = any(k is not h and k["track"]["side"] == named and not wrong(k["track"]) for k in kept)
+                if not taken:
+                    tr["side"] = named
+                elif tr["side"] is None:            # two "right" hands: the newcomer is the other one
+                    tr["side"] = "left" if named == "right" else "right"
+        for h in kept:
+            side = h.pop("track")["side"]
+            h["side"] = {"left": "right", "right": "left"}.get(side) if self.swap else side
+        return kept
 
 
 class HandTracker:
-    def __init__(self, cam_index=0):
+    def __init__(self, cam_index=0, swap=False):
         import cv2
         import mediapipe as mp
         self.cv2, self.mp = cv2, mp
@@ -599,6 +660,7 @@ class HandTracker:
             raise RuntimeError(f"could not open camera {cam_index}")
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self.roles = HandRoles(swap)
         self.lock = threading.Lock()
         self.hands, self.preview, self.stamp = [], None, 0.0
         self.running = True
@@ -620,14 +682,21 @@ class HandTracker:
             h, w = rgb.shape[:2]
             res = det.process(rgb)
             hands = []
-            for lm in res.multi_hand_landmarks or []:
+            for lm, side in zip(res.multi_hand_landmarks or [], res.multi_handedness or []):
                 pts = np.array([(l.x, l.y, l.z) for l in lm.landmark])
                 info = analyse_hand(pts, w / h)
+                # the detector expects a mirrored picture, which this is
+                info["label"], info["score"] = side.classification[0].label, side.classification[0].score
+                info["wrist"] = (int(pts[0, 0] * w), int(pts[0, 1] * h))
                 hands.append(info)
                 draw.draw_landmarks(rgb, lm, mp.solutions.hands.HAND_CONNECTIONS)
-                cx, cy = int(pts[0, 0] * w), int(pts[0, 1] * h)
-                cv2.putText(rgb, info["gesture"], (cx - 30, min(h - 10, cy + 40)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 230, 80), 3)
+            hands = self.roles(hands, time.time())
+            for info in hands:
+                cx, cy = info["wrist"]
+                text = f"{(info['side'] or '?').upper()} {info['gesture']}"
+                cv2.putText(rgb, text, (int(np.clip(cx - 70, 5, w - 220)), min(h - 10, cy + 40)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                            (110, 210, 255) if info["side"] == "left" else (255, 230, 80), 3)
             small = cv2.resize(rgb, (256, int(256 * h / w)))
             with self.lock:
                 self.hands, self.preview, self.stamp = hands, small, time.time()
@@ -635,7 +704,7 @@ class HandTracker:
     def get(self):
         with self.lock:
             fresh = time.time() - self.stamp < 0.5
-            return (self.hands if fresh else []), self.preview
+            return (self.hands if fresh else []), self.preview, self.stamp
 
     def stop(self):
         self.running = False
@@ -644,71 +713,216 @@ class HandTracker:
 
 
 # --------------------------------------------------------------------------- controls
-class Controls:
+STYLES = ("ascii", "neon")
+PEACE_HOLD = 0.4        # seconds the peace sign must be held to switch style
+PEACE_REARM = 0.5       # seconds without it before it can switch again
+POSE_HOLD = 0.12        # seconds a pose must last before it does anything
+ZOOM_HOLD = 0.25        # seconds both fists must be closed before they zoom
+GRACE = 0.3             # seconds of misread pose that are forgiven
+
+SPIN_GAIN = 0.5         # tree turns per finger circle
+MAX_SPIN = 4.5          # rad/s, however fast the finger goes
+
+
+class CircleTracker:
+    """Measures how far a fingertip has travelled around a circle.
+
+    It adds up changes in the fingertip's direction of travel, so there is no
+    circle centre to find, and drifting or waving in straight lines counts as
+    nothing. Turning only starts after a clear arc, which keeps small
+    movements from nudging the tree.
+    """
+
+    STEP = 0.12         # shortest move that counts, in hand sizes
+    PAUSE = 0.35        # seconds without such a move = the circle has ended
+
     def __init__(self):
         self.reset()
 
     def reset(self):
+        self.last = self.heading = None
+        self.arc = 0.0
+        self.moved_at = -10.0
+        self.turning = False
+
+    def __call__(self, tip, size, now, start_arc):
+        """Angle (radians, positive = clockwise on screen) added by this sample."""
+        if self.last is None or now - self.moved_at > self.PAUSE:
+            if self.last is None or self.turning or self.heading is not None:
+                self.reset()
+                self.last, self.moved_at = tip, now
+                return 0.0
+        move = tip - self.last
+        if np.linalg.norm(move) < self.STEP * size:
+            return 0.0
+        heading = math.atan2(move[1], move[0])
+        self.last, self.moved_at = tip, now
+        previous, self.heading = self.heading, heading
+        if previous is None:
+            return 0.0
+        turn = (heading - previous + math.pi) % TAU - math.pi
+        if abs(turn) > 2.6:             # straight back the way it came: a wave, not a circle
+            self.arc = 0.0
+            return 0.0
+        if self.turning:
+            return turn
+        self.arc = self.arc + turn if self.arc * turn >= 0 else turn
+        self.turning = abs(self.arc) > start_arc
+        return 0.0
+
+
+class Controls:
+    def __init__(self, style=STYLES[0], spin_speed=1.0):
+        self.spin_gain = SPIN_GAIN * spin_speed
+        self.circle = CircleTracker()
+        self.style = style
+        self.peace_since = None         # when the current peace sign started
+        self.peace_seen = -10.0
+        self.peace_used = False         # one switch per sign, however long it is held
+        self.reset()
+
+    def next_style(self):
+        self.style = STYLES[(STYLES.index(self.style) + 1) % len(STYLES)]
+
+    def _track_peace(self, showing, now):
+        if showing:
+            self.peace_seen = now
+            if self.peace_since is None:
+                self.peace_since = now
+            if not self.peace_used and now - self.peace_since >= PEACE_HOLD:
+                self.peace_used = True
+                self.next_style()
+        else:
+            if not self.peace_used:
+                self.peace_since = None
+            if now - self.peace_seen > PEACE_REARM:
+                self.peace_since, self.peace_used = None, False
+
+    def reset(self):
         self.growth, self.growth_t = 0.0, 1.0          # grows in on launch
         self.yaw, self.yaw_vel, self.yaw_vel_t = 0.0, 0.35, 0.35
+        self.yaw_t = 0.0                # where the finger wants the tree to point
+        self.circle.reset()
+        self.hand_stamp = None
+        self.grab = None                # (hand height, tilt) when the right fist closed
+        self.zoom_grab = None           # (distance between fists, zoom) when both closed
+        self.zoomed_at = -10.0
         self.pitch, self.pitch_t = 0.28, 0.28
         self.zoom, self.zoom_t = 1.0, 1.0
         self.explode, self.explode_t = 0.0, 0.0
         self.snow, self.snow_t = 0.3, 0.3
         self.auto_spin = True
-        self.counts = {}
-        self.active = set()
+        self.pose = {"left": (None, 0.0), "right": (None, 0.0)}       # (gesture, since when)
         self.n_hands = 0
         self.last_hand = -10.0
 
-    def apply_hands(self, hands, now):
+    def turn(self, angle):
+        """Turn right away; positive moves the front of the tree to the right."""
+        self.yaw -= angle
+        self.yaw_t -= angle
+
+    def _follow_finger(self, hand, stamp):
+        """Circling the right index finger turns the tree; nothing else does."""
+        if stamp == self.hand_stamp:
+            return                      # same camera picture as last time
+        self.hand_stamp = stamp
+        # where the thumb is does not matter: only the left hand grows the tree
+        if hand and hand["gesture"] in ("point", "pinch"):
+            self.yaw_t += self.circle(hand["tip"], hand["size"], stamp, 1.2) * self.spin_gain
+        elif stamp - self.circle.moved_at > CircleTracker.PAUSE:
+            self.circle.reset()
+
+    def _held(self, side, gesture, now, hold=POSE_HOLD):
+        pose, since = self.pose[side]
+        return pose == gesture and now - since >= hold
+
+    def _zoom(self, left, right, now):
+        """Two closed fists take hold of the tree. Any other pose leaves the zoom alone."""
+        if not (left and right and left["gesture"] == right["gesture"] == "fist"):
+            if now - self.zoomed_at > GRACE:
+                self.zoom_grab = None
+            return
+        d = float(np.linalg.norm(left["center_a"] - right["center_a"]))
+        if self.zoom_grab is None:
+            if not (self._held("left", "fist", now, ZOOM_HOLD) and self._held("right", "fist", now, ZOOM_HOLD)):
+                return
+            self.zoom_grab = (d, self.zoom_t)
+        self.zoomed_at = now
+        self.zoom_t = float(np.clip(self.zoom_grab[1] * (d + 0.25) / (self.zoom_grab[0] + 0.25), 0.5, 2.5))
+
+    def apply_hands(self, hands, now, stamp=None):
+        """The right hand moves the view, the left hand changes the tree, both fists zoom."""
+        stamp = now if stamp is None else stamp
+        by_side = {h["side"]: h for h in hands}
+        left, right = by_side.get("left"), by_side.get("right")
+        for side, hand in (("left", left), ("right", right)):
+            gesture = hand["gesture"] if hand else None
+            if gesture != self.pose[side][0]:
+                self.pose[side] = (gesture, now)
         self.n_hands = len(hands)
-        present = {h["gesture"] for h in hands}
-        for g in ("pinch", "open", "fist", "other"):
-            self.counts[g] = self.counts.get(g, 0) + 1 if g in present else 0
-        self.active = {g for g, c in self.counts.items() if c >= 3}       # debounce
+        self._follow_finger(right, stamp)
+        self._track_peace(left is not None and left["gesture"] == "peace", now)
+        self._zoom(left, right, now)
         if not hands:
-            if now - self.last_hand > 1.5:
-                self.yaw_vel_t = 0.35 if self.auto_spin else 0.0
+            resting = now - self.last_hand > 1.5
+            self.yaw_vel_t = 0.35 if self.auto_spin and resting else 0.0
+            self.grab = None
             return
         self.last_hand = now
-        c = np.mean([h["center"] for h in hands], axis=0)
-        dx = c[0] - 0.5
-        self.yaw_vel_t = math.copysign(max(0.0, abs(dx) - 0.12), dx) * 7.0
-        self.pitch_t = float(np.clip(0.28 + (0.5 - c[1]) * 1.1, -0.2, 0.85))
-        if len(hands) >= 2:
-            d = float(np.linalg.norm(hands[0]["center_a"] - hands[1]["center_a"]))
-            self.zoom_t = float(np.interp(d, [0.15, 0.9], [0.55, 2.1]))
-        if "pinch" in self.active:
-            p = max(h["pinch"] for h in hands if h["gesture"] == "pinch") if "pinch" in present else None
-            if p is not None:
-                self.growth_t = float(np.clip((p - 0.18) / 0.8, 0, 1))
-        if "open" in self.active:
+        self.yaw_vel_t = 0.0            # a hand in view holds the tree still
+        both_fists = self.zoom_grab is not None or (
+            left and right and left["gesture"] == right["gesture"] == "fist")
+
+        # right fist alone grabs the view: up / down tilts it from where it was.
+        # A fist left over from zooming does not count until it has opened.
+        if not both_fists and self._held("right", "fist", now) and self.pose["right"][1] > self.zoomed_at:
+            y = float(right["center"][1])
+            if self.grab is None:
+                self.grab = (y, self.pitch_t)
+            travel = self.grab[0] - y
+            travel = math.copysign(max(0.0, abs(travel) - 0.03), travel)
+            self.pitch_t = float(np.clip(self.grab[1] + travel * 1.4, -0.2, 0.85))
+        else:
+            self.grab = None
+
+        # letting go after a zoom opens the hand; that is not a grow or a burst
+        if both_fists or self.pose["left"][1] - self.zoomed_at < 1.0:
+            return
+        if self._held("left", "pinch", now):
+            self.growth_t = float(np.clip((left["pinch"] - 0.18) / 0.8, 0, 1))
+        elif self._held("left", "open", now):
             self.explode_t, self.snow_t = 1.0, 1.0
-        if "fist" in self.active:
+        elif self._held("left", "fist", now):
             self.explode_t, self.snow_t = 0.0, 0.3
 
     def update(self, dt):
         self.growth = approach(self.growth, self.growth_t, 2.5, dt)
-        self.yaw_vel = approach(self.yaw_vel, self.yaw_vel_t, 4.0, dt)
-        self.yaw += self.yaw_vel * dt
-        self.pitch = approach(self.pitch, self.pitch_t, 4.0, dt)
+        # coasting stops quickly and starts gently
+        self.yaw_vel = approach(self.yaw_vel, self.yaw_vel_t, 6.0 if self.yaw_vel_t == 0 else 1.5, dt)
+        self.yaw_t += self.yaw_vel * dt
+        step = approach(self.yaw, self.yaw_t, 9.0, dt) - self.yaw
+        self.yaw += float(np.clip(step, -MAX_SPIN * dt, MAX_SPIN * dt))
+        self.yaw_t = float(np.clip(self.yaw_t, self.yaw - 0.8, self.yaw + 0.8))     # never spin on long after the finger
+        self.pitch = approach(self.pitch, self.pitch_t, 6.0, dt)
         self.zoom = approach(self.zoom, self.zoom_t, 4.0, dt)
         self.explode = approach(self.explode, self.explode_t, 2.2, dt)
         self.snow = approach(self.snow, self.snow_t, 1.5, dt)
 
 
 HELP = [
-    "HAND GESTURES",
-    "  index+thumb out, others curled : gap = grow",
-    "  move hand left/right           : spin",
-    "  move hand up/down              : tilt",
-    "  open palm                      : burst + blizzard",
-    "  fist                           : pull back together",
-    "  two hands apart/together       : zoom",
+    "RIGHT HAND moves the view",
+    "  point and draw circles    : spin",
+    "  fist, moved up/down       : tilt",
+    "LEFT HAND changes the tree",
+    "  thumb-index gap           : grow",
+    "  open palm / fist          : burst / gather",
+    "  peace sign (hold briefly) : switch style",
+    "BOTH FISTS apart/together   : zoom",
+    "  open a hand to lock the zoom",
     "KEYS  arrows grow/spin  W/S tilt  +/- zoom",
     "      SPACE burst  A auto-spin  P preview",
-    "      G glow  H help  R reset  ESC quit",
+    "      T style  G glow  H help  R reset",
+    "      X swap hands  ESC quit",
 ]
 
 
@@ -720,6 +934,30 @@ def pick_font(size):
     return pygame.font.Font(None, size + 4)
 
 
+class StyleWipe:
+    """Glitchy change of style: the old picture tears away in horizontal bands."""
+
+    def __init__(self, old, now, duration=0.7, band=22):
+        self.old, self.t0, self.duration, self.band = old, now, duration, band
+        n = old.get_height() // band + 1
+        self.leave = rng.uniform(0.15, 1.0, n)
+        self.side = rng.choice([-1, 1], n)
+
+    def draw(self, screen, now):
+        p = (now - self.t0) / self.duration
+        for i in np.nonzero(self.leave > p)[0]:
+            y = int(i) * self.band
+            dx = int(self.side[i] * 160 * (p / self.leave[i]) ** 3)
+            screen.blit(self.old, (dx, y), (0, y, self.old.get_width(), self.band))
+        return p < 1
+
+
+def draw_text(screen, font, text, pos, color, shadow):
+    if shadow:
+        screen.blit(font.render(text, True, (0, 10, 60)), (pos[0] + 1, pos[1] + 1))
+    screen.blit(font.render(text, True, color), pos)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Hand-controlled ASCII Christmas tree")
     ap.add_argument("--width", type=int, default=1000)
@@ -727,6 +965,9 @@ def main():
     ap.add_argument("--font-size", type=int, default=11, help="smaller = more detail, slower")
     ap.add_argument("--density", type=float, default=1.0, help="point-cloud density multiplier")
     ap.add_argument("--camera", type=int, default=0, help="webcam index")
+    ap.add_argument("--style", choices=STYLES, default=STYLES[0], help="look to start with")
+    ap.add_argument("--spin-speed", type=float, default=1.0, help="how far the tree turns per finger circle (1 = half a turn)")
+    ap.add_argument("--swap-hands", action="store_true", help="swap the jobs of the left and right hand")
     ap.add_argument("--no-camera", action="store_true", help="keyboard / mouse only")
     ap.add_argument("--fps", type=int, default=40)
     ap.add_argument("--screenshot", help=argparse.SUPPRESS)
@@ -740,12 +981,15 @@ def main():
     hud_font = pick_font(13)
     renderer = Renderer(font, args.width, args.height)
     scene = Scene(args.density)
-    ctl = Controls()
+    neon = NeonStyle(args.width, args.height)
+    ctl = Controls(args.style, args.spin_speed)
+    shown_style, wipe = ctl.style, None
+    frame_img = pygame.Surface((args.width, args.height))      # last picture, without the HUD
 
     tracker = None
     if not args.no_camera:
         try:
-            tracker = HandTracker(args.camera)
+            tracker = HandTracker(args.camera, args.swap_hands)
         except Exception as ex:  # keep going with keyboard / mouse
             print(f"[hand tracking off] {ex}")
 
@@ -777,6 +1021,12 @@ def main():
                     show_preview = not show_preview
                 elif k == pygame.K_g:
                     glow = not glow
+                elif k == pygame.K_x and tracker:
+                    tracker.roles.swap = not tracker.roles.swap
+                elif k == pygame.K_t:
+                    ctl.next_style()
+                elif k in (pygame.K_1, pygame.K_2):
+                    ctl.style = STYLES[k - pygame.K_1]
                 elif k == pygame.K_r:
                     ctl.reset()
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
@@ -784,7 +1034,7 @@ def main():
             elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
                 dragging = False
             elif ev.type == pygame.MOUSEMOTION and dragging:
-                ctl.yaw += ev.rel[0] * 0.01
+                ctl.turn(ev.rel[0] * 0.01)
                 ctl.pitch_t = float(np.clip(ctl.pitch_t + ev.rel[1] * 0.005, -0.2, 0.85))
             elif ev.type == pygame.MOUSEWHEEL:
                 ctl.zoom_t = float(np.clip(ctl.zoom_t * (1.1 ** ev.y), 0.5, 2.5))
@@ -795,9 +1045,9 @@ def main():
         if keys[pygame.K_DOWN]:
             ctl.growth_t = max(0.0, ctl.growth_t - 0.6 * dt)
         if keys[pygame.K_LEFT]:
-            ctl.yaw -= 1.8 * dt
+            ctl.turn(-1.8 * dt)
         if keys[pygame.K_RIGHT]:
-            ctl.yaw += 1.8 * dt
+            ctl.turn(1.8 * dt)
         if keys[pygame.K_w]:
             ctl.pitch_t = min(0.85, ctl.pitch_t + 0.8 * dt)
         if keys[pygame.K_s]:
@@ -809,30 +1059,40 @@ def main():
 
         preview = None
         if tracker:
-            hands, preview = tracker.get()
-            ctl.apply_hands(hands, now)
+            hands, preview, stamp = tracker.get()
+            ctl.apply_hands(hands, now, stamp)
         ctl.update(dt)
 
-        cloud = scene.frame(ctl, t, dt)
-        surf = renderer.render(cloud, ctl.yaw, ctl.pitch, ctl.zoom, t)
-        screen.fill((0, 0, 0))
-        ox, oy = (args.width - renderer.W) // 2, (args.height - renderer.H) // 2
-        screen.blit(surf, (ox, oy))
-        if glow:   # cheap bloom: blurred copy added on top
-            small = pygame.transform.smoothscale(surf, (renderer.W // 10, renderer.H // 10))
-            halo = pygame.transform.smoothscale(small, (renderer.W, renderer.H))
-            halo.fill((110, 110, 110), special_flags=pygame.BLEND_RGB_MULT)
-            screen.blit(halo, (ox, oy), special_flags=pygame.BLEND_RGB_ADD)
+        if ctl.style != shown_style:
+            wipe, shown_style = StyleWipe(frame_img.copy(), now), ctl.style
+        if shown_style == "neon":
+            frame_img.blit(neon.render(ctl, t, dt, glow), (0, 0))
+        else:
+            cloud = scene.frame(ctl, t, dt)
+            surf = renderer.render(cloud, ctl.yaw, ctl.pitch, ctl.zoom, t)
+            frame_img.fill((0, 0, 0))
+            ox, oy = (args.width - renderer.W) // 2, (args.height - renderer.H) // 2
+            frame_img.blit(surf, (ox, oy))
+            if glow:   # cheap bloom: blurred copy added on top
+                small = pygame.transform.smoothscale(surf, (renderer.W // 10, renderer.H // 10))
+                halo = pygame.transform.smoothscale(small, (renderer.W, renderer.H))
+                halo.fill((110, 110, 110), special_flags=pygame.BLEND_RGB_MULT)
+                frame_img.blit(halo, (ox, oy), special_flags=pygame.BLEND_RGB_ADD)
+        screen.blit(frame_img, (0, 0))
+        if wipe and not wipe.draw(screen, now):
+            wipe = None
 
         # HUD
-        status = (f"growth {ctl.growth * 100:3.0f}%   hands {ctl.n_hands}   "
-                  f"gesture {', '.join(sorted(ctl.active)) or '-'}   {clock.get_fps():4.1f} fps")
+        on_blue = shown_style == "neon"
+        status = (f"{shown_style}   growth {ctl.growth * 100:3.0f}%   zoom {ctl.zoom * 100:3.0f}%   "
+                  f"left {ctl.pose['left'][0] or '-'}   right {ctl.pose['right'][0] or '-'}   {clock.get_fps():4.1f} fps")
         if not tracker:
             status += "   (no camera: keyboard / mouse)"
-        screen.blit(hud_font.render(status, True, (200, 210, 230)), (12, 10))
+        draw_text(screen, hud_font, status, (12, 10), (255, 255, 255) if on_blue else (200, 210, 230), on_blue)
         if show_help:
             for i, line in enumerate(HELP):
-                screen.blit(hud_font.render(line, True, (150, 160, 185)), (12, 34 + i * 17))
+                draw_text(screen, hud_font, line, (12, 34 + i * 17),
+                          (205, 228, 255) if on_blue else (150, 160, 185), on_blue)
         if show_preview and preview is not None:
             ph, pw = preview.shape[:2]
             img = pygame.image.frombuffer(preview.tobytes(), (pw, ph), "RGB")
