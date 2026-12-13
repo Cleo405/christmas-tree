@@ -13,6 +13,8 @@ import math
 import numpy as np
 import pygame
 
+from show import Deer, magic_circle
+
 TAU = 2 * math.pi
 CAM_DIST = 9.0
 TARGET_Y = 1.95
@@ -89,6 +91,13 @@ class NeonStyle:
         self._build_ground()
         self._build_snow(1100)
         self._build_background()
+        self._build_show()
+
+    def resize(self, width, height):
+        if (width, height) != (self.W, self.H):
+            self.W, self.H = width, height
+            self.surface = pygame.Surface((width, height), 0, 32)
+            self._build_background()
 
     # ------------------------------------------------------------------ building
     def _tile(self, kind, color):
@@ -176,7 +185,8 @@ class NeonStyle:
             ang.append(a[keep]); kind.append(col[keep]); ring.append(np.full(keep.sum(), k))
         self.rA, self.rC, self.rK = map(np.concatenate, (ang, kind, ring))
         self.ring_y, self.ring_r = np.array([2.80, 1.70]), np.array([1.45, 1.95])
-        self.ring_colors = [(255, 255, 255), (255, 130, 240), (90, 235, 255)]
+        self.ring_colors = [(255, 255, 255), (255, 130, 240), (90, 235, 255), (255, 214, 90), (160, 120, 255),
+                            (6, 14, 60), (210, 230, 255)]
 
     def _build_bars(self):
         """Stacks of thin horizontal glitch lines that hug the tree."""
@@ -251,6 +261,24 @@ class NeonStyle:
         self.nP = np.stack([r * np.cos(a), rng.uniform(0, 7, n), r * np.sin(a)], 1)
         self.nV = rng.uniform(.35, .85, n)
         self.nK = rng.integers(0, 3, n)
+
+    def _build_show(self):
+        """Magic circle, climbing ring and reindeer (see show.py)."""
+        rng = self.rng
+        self.cXZ = magic_circle(.062)
+        self.cR = np.hypot(self.cXZ[:, 0], self.cXZ[:, 1])
+        tint = rng.random(len(self.cXZ))
+        self.cC = [(255, 255, 255) if q < .25 else (120, 240, 255) if r < 2 else (255, 150, 240) if r > 3.3 else (150, 205, 255)
+                   for q, r in zip(tint, self.cR)]
+        self.dR = np.hypot(self.dP[:, 0], self.dP[:, 2])
+        n = 340
+        self.kA = np.arange(n) / n
+        self.kOff = rng.normal(0, .025, (n, 3))
+        stray = rng.random(n) < .16
+        self.kOff[stray] *= rng.uniform(4, 12, (stray.sum(), 1))
+        self.kS = np.where(stray, .5, 1.0)
+        self.deer = Deer(2600)
+        self.deerC = np.where(rng.random(self.deer.n) < .7, 0, 6)
 
     def _build_background(self):
         W, H, rng = self.W, self.H, self.rng
@@ -363,7 +391,7 @@ class NeonStyle:
         S.blit(self.bg, (0, 0))
         for x, y, w, v, c in self.streaks:
             S.fill(c, (int((x + v * t) % (W + w)) - w, y, w, 2))
-        self._draw_ground(S)
+        self._draw_ground(S, ctl.show)
 
         keys, xs, ys, zs = [], [], [], []
 
@@ -374,6 +402,12 @@ class NeonStyle:
         shown = np.ones(len(self.bP), bool)
         if a < .05:     # intact tree: skip blocks on the far side
             shown &= (-self.bN[:, 0] * self.sy + self.bN[:, 2] * self.cy) * self.cp < .35
+        show = ctl.show
+        front = TREE_Y0 - .1 + show.grown * (TREE_Y1 - TREE_Y0 + .2)     # the build show reveals the tree up to here
+        if show.grown < 1 or show.sprout < 1:
+            trunk = np.arange(len(self.bP)) < self.n_trunk
+            shown &= np.where(trunk, self.bP[:, 1] < show.sprout * (TREE_Y0 + .2) - .1,
+                              (self.bP[:, 1] < front + .12 * (self.bS / VOXEL - 1.3)) & (show.grown > .001))
         i = np.nonzero(shown)[0]
         P = self._burst(self.bP[i] * s, self.bX[i], a, t)
         x, y, z, k = self._project(P)
@@ -384,7 +418,7 @@ class NeonStyle:
         add(self._key(0, self.bT[i] * 4 + shade, size, size), x - size / 2, y - size / 2, z)
 
         # --- light rings
-        reveal = float(smoothstep(.50, .74, g))
+        reveal = float(smoothstep(.50, .74, g)) * show.garland
         i = np.nonzero(self.rA <= reveal)[0] if reveal > 0 else np.zeros(0, int)
         glow_pts = []
         if len(i):
@@ -397,15 +431,17 @@ class NeonStyle:
             h = np.clip((.034 * k).astype(np.int64), 2, 24)
             x, y = np.round(x / 4) * 4, np.round(y / 4) * 4     # stair-stepped, like pixel art
             add(self._key(1, self.rC[i], w, h), x - w / 2, y, z)
-            front = z < CAM_DIST - .2
-            glow_pts = list(zip(x[front].tolist(), y[front].tolist(), self.rC[i][front].tolist()))
+            near = z < CAM_DIST - .2
+            glow_pts = list(zip(x[near].tolist(), y[near].tolist(), self.rC[i][near].tolist()))
+
+        self._show_sprites(show, add, glow_pts, t, g)
 
         # --- glitch lines: jump sideways a few times a second
         if e > .5:
             beat = np.floor(t * 2.5 + self.lPh)
             on = np.sin(beat * 12.9898 + self.lPh * 78.233) > -.45
             x, y, z, k = self._project(self._burst(self.lP * s, self.lX, a, t))
-            on &= z < CAM_DIST + .3
+            on &= (z < CAM_DIST + .3) & (self.lP[:, 1] < front - .05)
             i = np.nonzero(on)[0]
             w = np.clip((self.lW[i] * k[i]).astype(np.int64) // 4 * 4, 4, 400)
             cid = np.array([[MAGENTA, CYAN, YELLOW, SCARLET].index(c) for c in self.lC])[i]
@@ -423,7 +459,7 @@ class NeonStyle:
             w = np.clip((.034 * k).astype(np.int64), 2, 14)
             add(self._key(3, self.nK[:m], w, w), x, y, z)
 
-        keys, xs, ys, zs = map(np.concatenate, (keys, xs, ys, zs))
+        keys, xs, ys, zs = (np.concatenate([np.atleast_1d(v) for v in q]) for q in (keys, xs, ys, zs))
         ok = (xs > -400) & (xs < W) & (ys > -90) & (ys < H)
         keys, xs, ys, zs = keys[ok], xs[ok], ys[ok], zs[ok]
         order = np.argsort(-zs, kind="stable")
@@ -431,7 +467,8 @@ class NeonStyle:
         sprites = list(zip(keys[order].tolist(), zip(xs[order].astype(int).tolist(), ys[order].astype(int).tolist())))
 
         # solid objects are drawn in between the sprites, back to front
-        solids = self._gems(g, a, s, t, dt) + self._gifts(g, a, t, dt) + self._star(g, a, s, t, dt, ctl.yaw)
+        solids = (self._gems(g, a, s, t, dt, front) + self._gifts(g, a, t, dt, show)
+                  + self._star(g, a, s, t, dt, ctl.yaw, show))
         solids.sort(key=lambda o: -o[0])
         done = 0
         sprite = self._sprite
@@ -453,11 +490,54 @@ class NeonStyle:
         self._tear(S, t, a)
         return S
 
-    def _draw_ground(self, S):
+    def _draw_ground(self, S, show):
+        edge = show.floor * 4.2 if show.floor < 1 else 99
         x, y, z, k = self._project(self.dP)
         w, h = (self.dW * k).astype(int), np.maximum(2, self.dH * k).astype(int)
         for i in np.argsort(-z):
-            S.fill(self.dC[i], (int(x[i] - w[i] / 2), int(y[i]), int(w[i]), int(h[i])))
+            if self.dR[i] < edge:
+                S.fill(self.dC[i], (int(x[i] - w[i] / 2), int(y[i]), int(w[i]), int(h[i])))
+        # the magic circle lies flat on the ground, so everything else is drawn over it
+        x, y, _, k = self._project(np.stack([self.cXZ[:, 0], np.zeros(len(self.cXZ)), self.cXZ[:, 1]], 1))
+        x, y = (np.round(x / 3) * 3).astype(int).tolist(), (np.round(y / 3) * 3).astype(int).tolist()
+        w, h = np.maximum(2, .045 * k).astype(int).tolist(), np.maximum(2, .02 * k).astype(int).tolist()
+        for i in np.nonzero(self.cR < edge)[0].tolist():
+            new = edge - self.cR[i] < .45       # bright where it has just appeared
+            S.fill((255, 255, 255) if new else self.cC[i], (x[i], y[i], w[i] * 2 if new else w[i], h[i] + (2 if new else 0)))
+
+    def _show_sprites(self, show, add, glow_pts, t, g):
+        """Seed, climbing ring, sparks and reindeer, as pixels."""
+        def put(P, color, width, height=None, behind=0.0):
+            x, y, z, k = self._project(P)
+            w = np.clip(width * k, 2, 60).astype(np.int64)
+            h = w if height is None else np.clip(height * k, 2, 40).astype(np.int64)
+            x, y = np.round(x / 3) * 3, np.round(y / 3) * 3
+            add(self._key(1, color, w, h), x - w / 2, y - h / 2, z + behind)
+            return x, y, z
+
+        if show.planted and show.seed < 1:
+            y = 5.6 * (1 - show.seed ** 2) + np.arange(14) * .09
+            P = np.stack([np.zeros(14), y, np.zeros(14)], 1)
+            x, y, z = put(P, np.where(np.arange(14) < 4, 0, 2), np.linspace(.12, .03, 14))
+            glow_pts += [(float(x[0]), float(y[0]), 2)] * 3
+        if show.ring > .05:
+            y = TREE_Y0 + show.grown * (TREE_Y1 - TREE_Y0)
+            r = float(tree_radius(y)) + .34
+            i = np.nonzero(self.kA <= show.ring_arc)[0]
+            a = self.kA[i] * TAU + show.ring_spin
+            P = np.stack([r * np.cos(a), y + .04 * np.sin(a * 3 + t * 4), r * np.sin(a)], 1) + self.kOff[i]
+            color = np.array([0, 1, 4, 2, 3])[(self.kA[i] * 10 + t * 1.5).astype(int) % 5]
+            x, y, z = put(P, color, .10 * self.kS[i] * show.ring, .05 * self.kS[i] * show.ring)
+            near = z < CAM_DIST
+            glow_pts += list(zip(x[near].tolist(), y[near].tolist(), np.minimum(color[near], 2).tolist()))
+        sparks = show.sparks(STAR_Y)
+        if sparks is not None and len(sparks[0]):
+            P, c, e = sparks
+            put(P, np.array([0, 3, 1, 2])[(c * 4).astype(int) % 4], .02 + .05 * e)
+        if show.deer > .01 and g > .9:
+            P = self.deer.place(show, t, radius=2.35, lift=.95, scale=1.25)
+            put(P, np.full(len(P), 5), .085, behind=.06)        # dark edge keeps it readable on the tree
+            put(P, self.deerC, .045)
 
     def _tear(self, S, t, a):
         """Every few seconds a handful of rows slip sideways for a moment."""
@@ -479,8 +559,8 @@ class NeonStyle:
         w = np.asarray(white, float)[..., None]
         return np.clip(c * (1 - w) + 255 * w, 0, 255).astype(int)
 
-    def _gems(self, g, a, s, t, dt):
-        self.gp = self._step(self.gp, g >= self.gT, dt, 2.2)
+    def _gems(self, g, a, s, t, dt, front):
+        self.gp = self._step(self.gp, (g >= self.gT) & (self.gC[:, 1] < front - .1), dt, 2.2)
         C = self._burst(self.gC * s, self.gX, a, t)
         out = []
         for i in np.nonzero(self.gp > .01)[0]:
@@ -505,8 +585,8 @@ class NeonStyle:
                 pygame.draw.aalines(S, (226, 238, 255), True, pts)
         return draw
 
-    def _star(self, g, a, s, t, dt, yaw):
-        self.sp = float(self._step(self.sp, g >= .86, dt, 1.8))
+    def _star(self, g, a, s, t, dt, yaw, show):
+        self.sp = float(self._step(self.sp, g >= .86 and show.star, dt, 1.8))
         if self.sp < .01:
             return []
         k = float(ease_out_back(self.sp)) * s
@@ -521,6 +601,12 @@ class NeonStyle:
         stem = self._project(np.array([[0, (TREE_Y1 - .05) * s + .25 * a, 0]]))
 
         def draw(S):
+            if a < .5:                          # cross of light
+                for reach, wide, color in ((1.15, .016, (120, 170, 255)), (.85, .03, (205, 222, 255)), (.55, .05, (255, 255, 255))):
+                    n = int(reach * pk[0] * k * (.92 + .08 * math.sin(t * 2.3)))
+                    m = max(1, int(wide * pk[0] * k))
+                    S.fill(color, (int(x[10]) - n, int(y[10]) - m // 2, 2 * n, m))
+                    S.fill(color, (int(x[10]) - m // 2, int(y[10]) - n, m, n))
             h = int(stem[1][0] - y[10])
             S.fill((215, 205, 250), (int(x[10]) - px, int(y[10]), px * 2, max(h, 1)))
             for c, f in zip(col, F):
@@ -533,8 +619,9 @@ class NeonStyle:
                     S.fill((250, 248, 255), (int(qx // px * px), int(qy // px * px), px, px))
         return [(float(z[10]) - .1, draw)]
 
-    def _gifts(self, g, a, t, dt):
-        self.fp = self._step(self.fp, g >= self.fT, dt, 1.1)
+    def _gifts(self, g, a, t, dt, show):
+        called = np.array([show.gift_out(i) for i in range(len(GIFTS))])
+        self.fp = self._step(self.fp, (g >= self.fT) & called, dt, 1.1)
         out = []
         for i, (ang, dist, size, yaw) in enumerate(GIFTS):
             if self.fp[i] <= 0:

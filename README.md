@@ -29,7 +29,31 @@ On macOS, the first run asks for camera access for the app that launched it
 (Terminal, VS Code, …). If it was denied, enable it in
 System Settings → Privacy & Security → Camera and restart that app.
 
-## Gestures
+## Build the tree
+
+The app starts with an empty night. Each gesture adds one part, and a hint at the
+bottom shows the next one. Either hand works.
+
+| Step | Gesture | What happens |
+|---|---|---|
+| 1 | Make a fist, then open it (or hold your palm open) | a seed of light falls and a magic circle spreads over the ground |
+| 2 | Point and draw circles | a ring of light climbs and the tree grows beneath it |
+| 3 | Snap your fingers | the star lights up |
+| 4 | Draw circles again | the garland winds down the tree |
+| 5 | Open both hands | gifts drop in |
+| 6 | Make a heart with both hands | a reindeer gallops around the tree |
+| 7 | Wave with one hand | snow pours from the star |
+
+After that your hands control the finished tree, as described below.
+
+**N** plays the current step for you, **ENTER** finishes the tree at once and
+**B** builds it again. **H** hides or shows the on-screen guides, and they stay hidden
+when you build again; `--no-hints` starts without them. `--skip-build` starts with the finished tree.
+
+Press **V** for the camera view: a tall window with the camera on top and the tree
+below. `--camera-view` starts that way.
+
+## Control the finished tree
 
 Each hand has its own job, so they don't interfere and can work at the same time.
 
@@ -57,9 +81,9 @@ about 1.5 seconds after your hands leave.
 ## Keyboard / mouse
 
 Arrows ↑↓ grow, ←→ spin · W/S tilt · +/- or wheel zoom · drag to rotate ·
-T (or 1 / 2) style · SPACE burst · A auto-spin · P camera preview · G glow · X swap hands · H help · R reset · ESC quit
+T (or 1 / 2) style · SPACE burst · A auto-spin · P camera preview · G glow · V camera view · B build again · X swap hands · H help · R reset · ESC quit
 
 ## Options
 
-`--style neon` · `--spin-speed 2` (a full turn per finger circle; 1 is half a turn) · `--font-size 9` (more detail, slower) · `--density 1.5` · `--camera 1` ·
+`--style neon` · `--spin-speed 2` (a full turn per finger circle; 1 is half a turn) · `--skip-build` · `--camera-view` · `--font-size 7` (more detail, slower; default 8) · `--density 1.5` · `--camera 1` ·
 `--swap-hands` · `--no-camera` · `--width/--height`

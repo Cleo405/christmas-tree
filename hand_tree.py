@@ -14,6 +14,8 @@ hand tracker (running in a background thread) drives the scene:
   left peace sign, held for a moment                        switch style
   both fists, apart / together                              zoom in / out
 
+Before that the tree is built one gesture at a time (show.py).
+
 Two styles: "ascii" (characters, this file) and "neon" (neon_style.py).
 
 Keyboard: T or 1/2 style, arrows (grow / spin), W/S tilt, +/- zoom, SPACE burst, A auto-spin,
@@ -31,6 +33,7 @@ import numpy as np
 import pygame
 
 from neon_style import NeonStyle
+from show import STEPS, Deer, Show, magic_circle, rainbow
 
 TAU = 2 * math.pi
 rng = np.random.default_rng(12)
@@ -71,7 +74,7 @@ G_STAR, G_PLUS, G_DOT = GLYPHS.index("*"), GLYPHS.index("+"), GLYPHS.index(".")
 
 CAM_DIST = 9.0
 TARGET_Y = 1.6
-LIGHT_DIR = np.array([-0.55, 0.75, -0.65]) / np.linalg.norm([-0.55, 0.75, -0.65])
+LIGHT_DIR = np.array([-0.80, 0.50, -0.45]) / np.linalg.norm([-0.80, 0.50, -0.45])
 HALF_VEC = (LIGHT_DIR + [0, 0, -1]) / np.linalg.norm(LIGHT_DIR + [0, 0, -1])
 
 
@@ -171,15 +174,16 @@ class Cloud:
 class Scene:
     def __init__(self, density=1.0):
         d = density
-        self._build_tree(int(60000 * d))
+        self._build_tree(int(90000 * d))
         self._build_trunk(int(2500 * d))
-        self._build_garland(int(6000 * d))
+        self._build_garland(int(12000 * d))
         self._build_baubles(22, int(420 * d))
         self._build_lights(150)
         self._build_star(int(2600 * d))
         self._build_gifts(int(2600 * d))
-        self._build_ground(int(18000 * d))
+        self._build_ground(int(26000 * d))
         self._build_snow(1600)
+        self._build_show(d)
         # explosion offsets for everything that bursts
         self.explode_offsets = {}
         for name in ("tree", "trunk", "garland", "baubles", "lights", "star", "gifts"):
@@ -213,7 +217,7 @@ class Scene:
             shade = rng.choice(3, n, p=[.5, .3, .2])
             base = np.array([(35, 135, 55), (50, 160, 70), (25, 105, 45)])[shade]
             # shadow band under the tier above makes each layer read as a separate skirt
-            shadow = 1.0 - (0.55 * smoothstep(0.25, 0.75, v) if k < len(TIERS) - 1 else 0 * v)
+            shadow = 1.0 - (0.80 * smoothstep(0.12, 0.50, v) if k < len(TIERS) - 1 else 0 * v)
             C.append(colors(base, n, 0.12) * shadow[:, None].astype(np.float32))
             T.append(np.full(n, k))
             # underside (seen when the camera tilts low)
@@ -235,7 +239,7 @@ class Scene:
         N = np.stack([np.cos(th), np.zeros(n), np.sin(th)], 1)
         self.trunk = Cloud(P, N, colors((115, 72, 40), n, 0.15))
 
-    def _build_garland(self, n, turns=4.5, tube=0.055):
+    def _build_garland(self, n, turns=5.5, tube=0.085):
         ygrid = np.linspace(0, TOP, 500)
         rg = tree_radius(ygrid)
         k = np.ones(31) / 31
@@ -243,13 +247,14 @@ class Scene:
         u = np.sort(rng.random(n))
         y = 0.6 + u * (TOP - 0.85)
         th = u * turns * TAU
-        r = np.interp(y, ygrid, rs) * 0.98 + 0.03
+        r = np.interp(y, ygrid, rs) * 1.0 + 0.05
         off = rand_unit(n)
         P = np.stack([r * np.cos(th), y, r * np.sin(th)], 1) + off * tube
-        stripe = (np.floor(u * turns * 18) % 2).astype(bool)
-        C = np.where(stripe[:, None], colors(RED, n, 0.08), colors((185, 20, 30), n, 0.08))
-        self.garland = Cloud(P, off, C, shine=0.6)
+        stripe = 0.78 + 0.22 * (np.floor(u * turns * 18) % 2)
+        C = np.clip(rainbow(u * 3.0) * stripe[:, None] * (1 + rng.normal(0, 0.08, (n, 1))), 0, 1)
+        self.garland = Cloud(P, off, C, shine=0.6, emit=0.8)
         self.garland_u = u
+        self.env_y, self.env_r = ygrid, rs
 
     def _surface_spot(self, k, v, th, out=0.0):
         yb, yt, rb = np.asarray(TIERS)[k].T
@@ -275,6 +280,7 @@ class Scene:
         self.baubles = Cloud(np.concatenate(P), np.concatenate(N), np.concatenate(C), shine=1.0)
         self.bauble_id = np.concatenate(ids)
         self.bauble_center = np.concatenate(centers).astype(np.float32)
+        self.bauble_y = np.array([c[0, 1] for c in centers])
         self.bauble_T = rng.uniform(0.64, 0.84, count)
         self.bauble_p = np.zeros(count)
 
@@ -286,6 +292,7 @@ class Scene:
         C = np.repeat(np.array(LIGHT_COLORS, np.float32)[cidx] / 255, per, 0)
         self.lights = Cloud(P, rand_unit(count * per), C, emit=1.0, jitter=False)
         self.light_id = np.repeat(np.arange(count), per)
+        self.light_y = centers[:, 1]
         self.light_T = rng.uniform(0.58, 0.80, count)
         self.light_p = np.zeros(count)
         self.light_w = rng.uniform(1.5, 4.5, count)
@@ -373,7 +380,7 @@ class Scene:
         y = 0.025 * np.sin(r * 5 + th * 3) * rng.random(m)
         P = np.stack([r * np.cos(th), y, r * np.sin(th)], 1)
         N = np.array([0, 1, 0]) + rng.normal(0, 0.3, (m, 3))
-        self.ground = Cloud(P, N, colors((215, 222, 238), m, 0.06), shine=0.15)
+        self.ground = Cloud(P, N, colors((58, 64, 88), m, 0.08))
 
     def _build_snow(self, n):
         r = 4.6 * np.sqrt(rng.random(n))
@@ -384,6 +391,65 @@ class Scene:
         glyph = rng.choice([G_STAR, G_PLUS, G_DOT], n, p=[.55, .25, .2])
         self.snow = Cloud(self.snow_base, np.tile([0, 0, -1], (n, 1)), colors((235, 242, 255), n, 0.05),
                           emit=0.8, glyph=glyph, jitter=False)
+
+    def _build_show(self, d):
+        """Things that belong to the build show: magic circle, ring of light, star rays, reindeer."""
+        xz = magic_circle(0.022)
+        n = len(xz)
+        P = np.stack([xz[:, 0], np.full(n, 0.07), xz[:, 1]], 1)
+        self.circle = Cloud(P, np.tile([0, 1, 0], (n, 1)), colors((250, 205, 95), n, 0.08), emit=0.62)
+        self.circle_r = np.hypot(xz[:, 0], xz[:, 1])
+        self.ground_r = np.hypot(self.ground.P[:, 0], self.ground.P[:, 2])
+
+        n = int(6000 * d)
+        self.ring_a = np.sort(rng.random(n))
+        self.ring_off = rand_unit(n) * 0.065
+        stray = rng.random(n) < 0.12            # loose sparks around the ring
+        self.ring_off[stray] *= rng.uniform(2, 6, (stray.sum(), 1))
+        self.ring_cloud = Cloud(self.ring_off, self.ring_off, np.ones((n, 3)), emit=1.0)
+        self.ring_dim = np.where(stray, 0.35, 1.0)
+
+        n = int(900 * d)
+        arm = rng.integers(0, 8, n)
+        far = rng.random(n) ** 1.6
+        reach = np.where(arm % 2 == 0, 1.0, 0.45)[:] * far
+        a = arm * TAU / 8
+        self.flare_xy = np.stack([reach * np.cos(a), reach * np.sin(a)], 1) + rng.normal(0, 0.008, (n, 2))
+        self.flare_e = (1 - far) ** 1.1 * 0.85
+        self.flare = Cloud(np.zeros((n, 3)), np.tile([0, 0, -1], (n, 1)), colors((255, 226, 150), n, 0.04), jitter=False)
+
+        self.deer = Deer(16000 * d)
+        n = self.deer.n
+        self.deer_cloud = Cloud(np.zeros((n, 3)), rand_unit(n), colors((240, 246, 255), n, 0.05), emit=0.85)
+        self.tree_rough = rng.normal(0, 0.05, len(self.tree.P)).astype(np.float32)
+        seed = rng.random(260) ** 1.5
+        self.seed_tail = np.stack([rng.normal(0, 0.03, 260), seed * 1.3, rng.normal(0, 0.03, 260)], 1)
+        self.seed_cloud = Cloud(self.seed_tail, rand_unit(260), colors((235, 242, 255), 260, 0.03))
+        self.seed_e = (1 - seed) * 0.95 + 0.05
+
+    def _show_parts(self, ctl, t, add):
+        p = ctl.show
+        if p.planted and p.seed < 1:
+            P = self.seed_tail.copy()
+            P[:, 1] += 5.4 * (1 - p.seed ** 2)
+            add(None, self.seed_cloud, P, E=self.seed_e)
+        if p.ring > 0.02:
+            y = 0.5 + p.grown * (TOP - 0.45)
+            r = np.interp(y, self.env_y, self.env_r) + 0.28
+            a = self.ring_a * TAU + p.ring_spin
+            P = np.stack([r * np.cos(a), y + 0.04 * np.sin(a * 3 + t * 4), r * np.sin(a)], 1) + self.ring_off
+            self.ring_cloud.C = np.clip(rainbow(self.ring_a * 2 + t * 0.2) * 0.85 + 0.15, 0, 1).astype(np.float32)
+            flicker = self.ring_dim * (0.75 + 0.25 * np.sin(self.ring_a * 90 + t * 9))
+            add(None, self.ring_cloud, P, self.ring_a <= p.ring_arc, E=p.ring * flicker)
+        sparks = p.sparks(TOP + 0.24)
+        if sparks is not None:
+            P, c, e = sparks
+            n = len(P)
+            C = np.clip(rainbow(c) * 0.35 + 0.65, 0, 1)
+            glyph = np.where(e > 0.6, G_STAR, np.where(e > 0.3, G_PLUS, G_DOT))
+            add(None, Cloud(P, np.tile([0, 0, -1], (n, 1)), C, emit=0.3 + 0.7 * e, glyph=glyph, jitter=False), P)
+        if p.deer > 0.01 and ctl.growth > 0.9:
+            add(None, self.deer_cloud, self.deer.place(p, t, radius=2.45, lift=0.80, scale=1.45), E=np.full(self.deer.n, 0.25 + 0.65 * p.deer))
 
     # --- per frame ------------------------------------------------------------
     @staticmethod
@@ -406,6 +472,8 @@ class Scene:
         g, a = ctl.growth, ctl.explode
         e = smoothstep(0.0, 0.6, g)
         s = 0.08 + 0.92 * float(e)
+        show = ctl.show
+        front = show.grown * (TOP + 0.2)        # the build show reveals the tree up to here
         out = []
 
         def add(name, cl, P, mask=None, E=None):
@@ -413,7 +481,9 @@ class Scene:
             if a > 1e-3 and name:
                 E = np.maximum(cl.E if E is None else E, a * 0.35)
             m = np.ones(len(P), bool) if mask is None else mask
-            out.append(cl.subset(m, P=P, E=E))
+            if E is not None:
+                E = np.asarray(E, np.float32)
+            out.append(cl.subset(m, P=np.asarray(P, np.float32), E=E))
 
         # tree: tiers unfurl one after another while the whole thing scales up
         k = self.tree_tier
@@ -422,42 +492,64 @@ class Scene:
         P[:, 0] *= f * s
         P[:, 2] *= f * s
         P[:, 1] *= s
-        add("tree", self.tree, P, f > 0.02)
+        m = f > 0.02
+        if show.grown < 1:
+            m &= self.tree.P[:, 1] + self.tree_rough < front
+        if m.any():
+            add("tree", self.tree, P, m)
 
         P = self.trunk.P.copy()
         P[:, [0, 2]] *= max(s, 0.35)
         P[:, 1] *= s
-        add("trunk", self.trunk, P)
+        add("trunk", self.trunk, P, P[:, 1] < 0.8 * show.sprout if show.sprout < 1 else None)
 
         # garland draws itself upward
         reveal = float(smoothstep(0.50, 0.72, g))
-        add("garland", self.garland, self.garland.P * s, self.garland_u <= reveal * 1.001 - 0.001 if reveal < 1 else None)
+        m = self.garland_u <= reveal * 1.001 - 0.001
+        if show.garland < 1:
+            m &= self.garland_u > 1 - show.garland
+        add("garland", self.garland, self.garland.P * s, m)
 
         # baubles pop in
-        self.bauble_p = self._step(self.bauble_p, g >= self.bauble_T, dt, 2.2)
+        self.bauble_p = self._step(self.bauble_p, (g >= self.bauble_T) & (self.bauble_y < front - 0.1), dt, 2.2)
         sc = ease_out_back(self.bauble_p)[self.bauble_id][:, None]
         Pb = (self.bauble_center + (self.baubles.P - self.bauble_center) * sc) * s
         add("baubles", self.baubles, Pb, self.bauble_p[self.bauble_id] > 0.01)
 
         # twinkling lights
-        self.light_p = self._step(self.light_p, g >= self.light_T, dt, 2.5)
+        wound = -1 if show.garland >= 1 else 0.6 + (1 - show.garland) * (TOP - 0.6)
+        self.light_p = self._step(self.light_p, (g >= self.light_T) & (self.light_y > wound), dt, 2.5)
         tw = self.light_p * (0.6 + 0.4 * np.sin(t * self.light_w + self.light_ph))
         add("lights", self.lights, self.lights.P * s, self.light_p[self.light_id] > 0.01, E=tw[self.light_id].astype(np.float32))
 
         # star
-        self.star_p = float(self._step(self.star_p, g >= 0.86, dt, 1.8))
+        self.star_p = float(self._step(self.star_p, g >= 0.86 and show.star, dt, 1.8))
         if self.star_p > 0.01:
             Ps = rot_y(self.star.P - self.star_center, t * 0.8) * float(ease_out_back(self.star_p)) + self.star_center
             add("star", self.star, Ps * s, E=np.full(len(Ps), 0.9 + 0.1 * math.sin(t * 3), np.float32))
+            if a < 0.9:                         # rays always face the viewer
+                k = float(ease_out_back(self.star_p)) * (0.9 + 0.1 * math.sin(t * 2.3))
+                x, y = self.flare_xy.T * k
+                Pf = np.stack([x * math.cos(ctl.yaw), y, x * math.sin(ctl.yaw)], 1) + self.star_center * s
+                add(None, self.flare, Pf, E=self.flare_e * (1 - a) * self.star_p)
 
         # gifts drop in and bounce
-        self.gift_p = self._step(self.gift_p, g >= self.gift_T, dt, 1.3)
+        called = np.array([show.gift_out(i) for i in range(len(GIFTS))])
+        self.gift_p = self._step(self.gift_p, (g >= self.gift_T) & called, dt, 1.3)
         drop = (1 - ease_out_bounce(self.gift_p)) * 3.5
         Pg = self.gifts.P.copy()
         Pg[:, 1] += drop[self.gift_id]
         add("gifts", self.gifts, Pg, self.gift_p[self.gift_id] > 0.0)
 
-        add(None, self.ground, self.ground.P)
+        if show.floor >= 1:
+            add(None, self.ground, self.ground.P)
+            add(None, self.circle, self.circle.P)
+        elif show.floor > 0:                    # spreads outwards behind a bright edge
+            edge = show.floor * 4.2
+            for cl, r in ((self.ground, self.ground_r), (self.circle, self.circle_r)):
+                lit = np.clip(1 - (edge - r) / 0.7, 0, 1)
+                add(None, cl, cl.P, r < edge, E=np.maximum(cl.E, lit * 0.95))
+        self._show_parts(ctl, t, add)
 
         # snow
         nvis = int(len(self.snow_base) * ctl.snow)
@@ -533,10 +625,11 @@ class Renderer:
             nz = -n[:, 1] * sp + nz0 * cp
             diff = np.clip(nx * LIGHT_DIR[0] + ny * LIGHT_DIR[1] + nz * LIGHT_DIR[2], 0, 1)
             spec = np.clip(nx * HALF_VEC[0] + ny * HALF_VEC[1] + nz * HALF_VEC[2], 0, 1) ** 28 * cl.S[win]
-            lum = 0.22 + 0.85 * diff
+            lum = 0.16 + 0.95 * diff
             fog = np.clip(1.12 - (z2[win] - CAM_DIST) * 0.07, 0.55, 1.15)
             C = cl.C[win]
-            rgb = C * ((0.30 + 0.85 * lum) * fog)[:, None] + spec[:, None] * 0.9
+            rgb = C * ((0.12 + 1.05 * lum) * fog)[:, None] + spec[:, None] * 0.9
+            rgb += (0.75 * diff ** 5)[:, None] * (0.45 + 0.55 * C)      # frosty where the light hits
             bright = np.clip(lum * fog * 0.9 + spec, 0, 1)
             E = cl.E[win]
             em = E > 0
@@ -594,7 +687,9 @@ def analyse_hand(p, aspect):
         gesture = "other"
     center = q[[0, 5, 9, 13, 17]].mean(0)
     return {"gesture": gesture, "pinch": pinch, "center": center / [aspect, 1.0], "center_a": center,
-            "tip": q[8], "size": size}
+            "tip": q[8], "thumb": q[4], "size": size,
+            "snap": float(np.linalg.norm(q[4] - q[12]) / size),         # thumb to middle finger
+            "reach": float(np.linalg.norm(q[12] - q[9]) / size)}        # how far the middle finger is uncurled
 
 
 class HandRoles:
@@ -612,10 +707,10 @@ class HandRoles:
 
     def __call__(self, hands, now):
         """hands: dicts with center_a, size, label, score. Returns them with "side" set."""
-        # the detector sometimes reports one hand twice, on top of itself
+        # the detector sometimes reports one hand twice, on top of itself, or sees tiny ones
         kept = []
         for h in sorted(hands, key=lambda h: -h["score"]):
-            if all(np.linalg.norm(h["center_a"] - k["center_a"]) > 0.6 * max(h["size"], k["size"]) for k in kept):
+            if h["size"] > 0.09 and all(np.linalg.norm(h["center_a"] - k["center_a"]) > 0.6 * max(h["size"], k["size"]) for k in kept):
                 kept.append(h)
         self.tracks = [tr for tr in self.tracks if now - tr["seen"] < self.KEEP]
         pairs = sorted(((float(np.linalg.norm(h["center_a"] - tr["pos"])), i, j)
@@ -663,15 +758,18 @@ class HandTracker:
         self.roles = HandRoles(swap)
         self.lock = threading.Lock()
         self.hands, self.preview, self.stamp = [], None, 0.0
+        self.view = (256, None)         # size of the picture to hand out; no height = uncropped
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self):
         cv2, mp = self.cv2, self.mp
-        det = mp.solutions.hands.Hands(max_num_hands=2, model_complexity=0,
-                                       min_detection_confidence=0.6, min_tracking_confidence=0.5)
+        det = mp.solutions.hands.Hands(max_num_hands=2, model_complexity=1,
+                                       min_detection_confidence=0.5, min_tracking_confidence=0.5)
         draw = mp.solutions.drawing_utils
+        dots = draw.DrawingSpec(color=(255, 255, 255), thickness=-1, circle_radius=5)
+        lines = draw.DrawingSpec(color=(245, 245, 245), thickness=2)
         while self.running:
             ok, frame = self.cap.read()
             if not ok:
@@ -689,15 +787,20 @@ class HandTracker:
                 info["label"], info["score"] = side.classification[0].label, side.classification[0].score
                 info["wrist"] = (int(pts[0, 0] * w), int(pts[0, 1] * h))
                 hands.append(info)
-                draw.draw_landmarks(rgb, lm, mp.solutions.hands.HAND_CONNECTIONS)
+                draw.draw_landmarks(rgb, lm, mp.solutions.hands.HAND_CONNECTIONS, dots, lines)
             hands = self.roles(hands, time.time())
             for info in hands:
                 cx, cy = info["wrist"]
                 text = f"{(info['side'] or '?').upper()} {info['gesture']}"
-                cv2.putText(rgb, text, (int(np.clip(cx - 70, 5, w - 220)), min(h - 10, cy + 40)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.0,
-                            (110, 210, 255) if info["side"] == "left" else (255, 230, 80), 3)
-            small = cv2.resize(rgb, (256, int(256 * h / w)))
+                big = self.view[1] is not None
+                cv2.putText(rgb, text, (int(np.clip(cx - 70, 5, w - 220)), min(h - (70 if big else 10), cy + 40)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6 if big else 1.0,
+                            (110, 210, 255) if info["side"] == "left" else (255, 230, 80), 2 if big else 3, cv2.LINE_AA)
+            vw, vh = self.view
+            if vh:                      # fill the view, cutting off the top and bottom
+                keep = min(h, round(w * vh / vw))
+                rgb = rgb[(h - keep) // 2:(h + keep) // 2]
+            small = np.ascontiguousarray(cv2.resize(rgb, (vw, vh or round(vw * h / w))))
             with self.lock:
                 self.hands, self.preview, self.stamp = hands, small, time.time()
 
@@ -772,13 +875,14 @@ class CircleTracker:
 
 
 class Controls:
-    def __init__(self, style=STYLES[0], spin_speed=1.0):
+    def __init__(self, style=STYLES[0], spin_speed=1.0, build=False):
         self.spin_gain = SPIN_GAIN * spin_speed
         self.circle = CircleTracker()
         self.style = style
         self.peace_since = None         # when the current peace sign started
         self.peace_seen = -10.0
         self.peace_used = False         # one switch per sign, however long it is held
+        self.show = Show(CircleTracker, active=build)
         self.reset()
 
     def next_style(self):
@@ -813,8 +917,21 @@ class Controls:
         self.snow, self.snow_t = 0.3, 0.3
         self.auto_spin = True
         self.pose = {"left": (None, 0.0), "right": (None, 0.0)}       # (gesture, since when)
-        self.n_hands = 0
         self.last_hand = -10.0
+
+    def build(self):
+        """Clear the stage and build the tree step by step."""
+        self.reset()
+        self.growth = 1.0               # the show decides what can be seen
+        self.show.restart()
+
+    def finish_build(self):
+        """Hand over to the normal controls; skips whatever has not been built yet."""
+        if self.show.active:
+            self.show.finish()
+        self.snow_t = 0.3
+        self.yaw_vel_t = 0.35 if self.auto_spin else 0.0
+        self.zoomed_at = self.last_hand = time.time()       # poses still held from the show do nothing
 
     def turn(self, angle):
         """Turn right away; positive moves the front of the tree to the right."""
@@ -859,9 +976,11 @@ class Controls:
             gesture = hand["gesture"] if hand else None
             if gesture != self.pose[side][0]:
                 self.pose[side] = (gesture, now)
-        self.n_hands = len(hands)
-        self._follow_finger(right, stamp)
         self._track_peace(left is not None and left["gesture"] == "peace", now)
+        if self.show.active:
+            self.show.apply_hands({h["side"] or "?": h for h in hands}, now, stamp, self.yaw)
+            return
+        self._follow_finger(right, stamp)
         self._zoom(left, right, now)
         if not hands:
             resting = now - self.last_hand > 1.5
@@ -896,6 +1015,15 @@ class Controls:
             self.explode_t, self.snow_t = 0.0, 0.3
 
     def update(self, dt):
+        if self.show.active:
+            self.growth = self.growth_t = 1.0
+            self.explode_t = 0.0
+            self.yaw_vel_t = 0.22       # turns gently by itself while it is being built
+            self.snow_t = 1.0 if self.show.over else 0.04
+            if self.show.update(dt):
+                self.finish_build()
+        else:
+            self.show.update(dt)
         self.growth = approach(self.growth, self.growth_t, 2.5, dt)
         # coasting stops quickly and starts gently
         self.yaw_vel = approach(self.yaw_vel, self.yaw_vel_t, 6.0 if self.yaw_vel_t == 0 else 1.5, dt)
@@ -922,7 +1050,8 @@ HELP = [
     "KEYS  arrows grow/spin  W/S tilt  +/- zoom",
     "      SPACE burst  A auto-spin  P preview",
     "      T style  G glow  H help  R reset",
-    "      X swap hands  ESC quit",
+    "      X swap hands  V camera view  B build again",
+    "      ESC quit",
 ]
 
 
@@ -958,15 +1087,38 @@ def draw_text(screen, font, text, pos, color, shadow):
     screen.blit(font.render(text, True, color), pos)
 
 
+def draw_hint(screen, font, small, text, keys, progress, on_blue):
+    """The next gesture, at the bottom of the tree view."""
+    a = font.render(text, True, (255, 255, 255))
+    room = screen.get_width() - 56
+    if a.get_width() > room:            # narrow camera view
+        a = pygame.transform.smoothscale(a, (room, round(a.get_height() * room / a.get_width())))
+    b = small.render(keys, True, (190, 214, 255) if on_blue else (165, 172, 190))
+    w, h = max(a.get_width(), b.get_width()) + 32, 58 if progress is None else 68
+    x = 14 if w + 300 < screen.get_width() else (screen.get_width() - w) // 2      # leaves room for the camera corner
+    y = screen.get_height() - h - 12
+    card = pygame.Surface((w, h), pygame.SRCALPHA)
+    pygame.draw.rect(card, (0, 14, 70, 190) if on_blue else (12, 14, 22, 205), (0, 0, w, h), border_radius=8)
+    card.blit(a, (16, 8))
+    card.blit(b, (16, 34))
+    if progress is not None:
+        pygame.draw.rect(card, (255, 255, 255, 50), (16, h - 12, w - 32, 4))
+        pygame.draw.rect(card, (255, 214, 90, 255), (16, h - 12, int((w - 32) * progress), 4))
+    screen.blit(card, (x, y))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Hand-controlled ASCII Christmas tree")
     ap.add_argument("--width", type=int, default=1000)
     ap.add_argument("--height", type=int, default=860)
-    ap.add_argument("--font-size", type=int, default=11, help="smaller = more detail, slower")
+    ap.add_argument("--font-size", type=int, default=8, help="smaller = more detail, slower")
     ap.add_argument("--density", type=float, default=1.0, help="point-cloud density multiplier")
     ap.add_argument("--camera", type=int, default=0, help="webcam index")
     ap.add_argument("--style", choices=STYLES, default=STYLES[0], help="look to start with")
     ap.add_argument("--spin-speed", type=float, default=1.0, help="how far the tree turns per finger circle (1 = half a turn)")
+    ap.add_argument("--skip-build", action="store_true", help="start with the finished tree")
+    ap.add_argument("--no-hints", action="store_true", help="start with the on-screen guides hidden (H shows them)")
+    ap.add_argument("--camera-view", action="store_true", help="start with the large camera picture above the tree")
     ap.add_argument("--swap-hands", action="store_true", help="swap the jobs of the left and right hand")
     ap.add_argument("--no-camera", action="store_true", help="keyboard / mouse only")
     ap.add_argument("--fps", type=int, default=40)
@@ -975,16 +1127,27 @@ def main():
     args = ap.parse_args()
 
     pygame.init()
-    screen = pygame.display.set_mode((args.width, args.height))
-    pygame.display.set_caption("Christmas Tree")
-    font = pick_font(args.font_size)
-    hud_font = pick_font(13)
-    renderer = Renderer(font, args.width, args.height)
+    desktop_h = pygame.display.get_desktop_sizes()[0][1]
+    hud_font, hint_font = pick_font(13), pick_font(19)
     scene = Scene(args.density)
     neon = NeonStyle(args.width, args.height)
-    ctl = Controls(args.style, args.spin_speed)
+    ctl = Controls(args.style, args.spin_speed, build=not args.skip_build)
+    if ctl.show.active:
+        ctl.build()
     shown_style, wipe = ctl.style, None
-    frame_img = pygame.Surface((args.width, args.height))      # last picture, without the HUD
+
+    def set_layout(camera_view):
+        """Returns the window, the part of it for the tree, its picture and the ASCII renderer."""
+        w, h, cam_h, size = args.width, args.height, 0, args.font_size
+        if camera_view:                 # tall window: camera above, tree below
+            h = min(1060, max(700, desktop_h - 110))
+            w = round(h * 0.66)
+            cam_h, size = round(w * 0.56), max(6, args.font_size - 2)
+        screen = pygame.display.set_mode((w, h))
+        neon.resize(w, h - cam_h)
+        if tracker:
+            tracker.view = (w, cam_h) if camera_view else (256, None)
+        return screen, pygame.Rect(0, cam_h, w, h - cam_h), pygame.Surface((w, h - cam_h)), Renderer(pick_font(size), w, h - cam_h)
 
     tracker = None
     if not args.no_camera:
@@ -993,7 +1156,11 @@ def main():
         except Exception as ex:  # keep going with keyboard / mouse
             print(f"[hand tracking off] {ex}")
 
-    show_help, show_preview, glow = True, True, True
+    camera_view = args.camera_view and tracker is not None
+    screen, area, frame_img, renderer = set_layout(camera_view)
+    pygame.display.set_caption("Christmas Tree")
+    show_help, show_preview, glow = not args.no_hints, True, True
+    handover = -10.0                    # when the build show ended
     clock = pygame.time.Clock()
     t0 = time.time()
     dragging, frame_no = False, 0
@@ -1009,7 +1176,18 @@ def main():
                 k = ev.key
                 if k in (pygame.K_ESCAPE, pygame.K_q):
                     running = False
-                elif k == pygame.K_SPACE:
+                elif k == pygame.K_b:
+                    wipe = StyleWipe(frame_img.copy(), now)
+                    ctl.build()
+                elif k == pygame.K_n:
+                    ctl.show.skip_step(ctl.yaw)
+                elif k == pygame.K_RETURN:
+                    if ctl.show.active:
+                        ctl.finish_build()
+                elif k == pygame.K_v and tracker:
+                    camera_view, wipe = not camera_view, None
+                    screen, area, frame_img, renderer = set_layout(camera_view)
+                elif k == pygame.K_SPACE and not ctl.show.active:
                     burst = ctl.explode_t < 0.5
                     ctl.explode_t, ctl.snow_t = (1.0, 1.0) if burst else (0.0, 0.3)
                 elif k == pygame.K_a:
@@ -1040,9 +1218,9 @@ def main():
                 ctl.zoom_t = float(np.clip(ctl.zoom_t * (1.1 ** ev.y), 0.5, 2.5))
 
         keys = pygame.key.get_pressed()
-        if keys[pygame.K_UP]:
+        if keys[pygame.K_UP] and not ctl.show.active:
             ctl.growth_t = min(1.0, ctl.growth_t + 0.6 * dt)
-        if keys[pygame.K_DOWN]:
+        if keys[pygame.K_DOWN] and not ctl.show.active:
             ctl.growth_t = max(0.0, ctl.growth_t - 0.6 * dt)
         if keys[pygame.K_LEFT]:
             ctl.turn(-1.8 * dt)
@@ -1061,7 +1239,10 @@ def main():
         if tracker:
             hands, preview, stamp = tracker.get()
             ctl.apply_hands(hands, now, stamp)
+        building = ctl.show.active
         ctl.update(dt)
+        if building and not ctl.show.active:
+            handover = now
 
         if ctl.style != shown_style:
             wipe, shown_style = StyleWipe(frame_img.copy(), now), ctl.style
@@ -1071,34 +1252,49 @@ def main():
             cloud = scene.frame(ctl, t, dt)
             surf = renderer.render(cloud, ctl.yaw, ctl.pitch, ctl.zoom, t)
             frame_img.fill((0, 0, 0))
-            ox, oy = (args.width - renderer.W) // 2, (args.height - renderer.H) // 2
+            ox, oy = (area.w - renderer.W) // 2, (area.h - renderer.H) // 2
             frame_img.blit(surf, (ox, oy))
             if glow:   # cheap bloom: blurred copy added on top
                 small = pygame.transform.smoothscale(surf, (renderer.W // 10, renderer.H // 10))
                 halo = pygame.transform.smoothscale(small, (renderer.W, renderer.H))
                 halo.fill((110, 110, 110), special_flags=pygame.BLEND_RGB_MULT)
                 frame_img.blit(halo, (ox, oy), special_flags=pygame.BLEND_RGB_ADD)
-        screen.blit(frame_img, (0, 0))
-        if wipe and not wipe.draw(screen, now):
+        stage = screen.subsurface(area)
+        stage.blit(frame_img, (0, 0))
+        if wipe and not wipe.draw(stage, now):
             wipe = None
+        if camera_view:
+            if preview is not None and preview.shape[:2] == (area.y, area.w):
+                screen.blit(pygame.image.frombuffer(preview.tobytes(), (area.w, area.y), "RGB"), (0, 0))
+            else:
+                screen.fill((20, 20, 24), (0, 0, area.w, area.y))
 
         # HUD
         on_blue = shown_style == "neon"
-        status = (f"{shown_style}   growth {ctl.growth * 100:3.0f}%   zoom {ctl.zoom * 100:3.0f}%   "
-                  f"left {ctl.pose['left'][0] or '-'}   right {ctl.pose['right'][0] or '-'}   {clock.get_fps():4.1f} fps")
-        if not tracker:
-            status += "   (no camera: keyboard / mouse)"
-        draw_text(screen, hud_font, status, (12, 10), (255, 255, 255) if on_blue else (200, 210, 230), on_blue)
-        if show_help:
-            for i, line in enumerate(HELP):
-                draw_text(screen, hud_font, line, (12, 34 + i * 17),
-                          (205, 228, 255) if on_blue else (150, 160, 185), on_blue)
-        if show_preview and preview is not None:
-            ph, pw = preview.shape[:2]
-            img = pygame.image.frombuffer(preview.tobytes(), (pw, ph), "RGB")
-            x, y = args.width - pw - 12, args.height - ph - 12
-            screen.blit(img, (x, y))
-            pygame.draw.rect(screen, (90, 100, 130), (x - 1, y - 1, pw + 2, ph + 2), 1)
+        show = ctl.show
+        if not camera_view:
+            status = (f"{shown_style}   growth {ctl.growth * 100:3.0f}%   zoom {ctl.zoom * 100:3.0f}%   "
+                      f"left {ctl.pose['left'][0] or '-'}   right {ctl.pose['right'][0] or '-'}   {clock.get_fps():4.1f} fps")
+            if not tracker:
+                status += "   (no camera: keyboard / mouse)"
+            draw_text(stage, hud_font, status, (12, 10), (255, 255, 255) if on_blue else (200, 210, 230), on_blue)
+            if show_help and not show.active:
+                for i, line in enumerate(HELP):
+                    draw_text(stage, hud_font, line, (12, 34 + i * 17),
+                              (205, 228, 255) if on_blue else (150, 160, 185), on_blue)
+            if show_preview and preview is not None and preview.shape[1] == 256:
+                ph, pw = preview.shape[:2]
+                img = pygame.image.frombuffer(preview.tobytes(), (pw, ph), "RGB")
+                x, y = area.w - pw - 12, area.h - ph - 12
+                stage.blit(img, (x, y))
+                pygame.draw.rect(stage, (90, 100, 130), (x - 1, y - 1, pw + 2, ph + 2), 1)
+        if not show_help:
+            pass                        # H hides every guide, also when building again
+        elif show.active and not show.over:
+            draw_hint(stage, hint_font, hud_font, f"{show.step + 1}/{len(STEPS)}  {show.hint}",
+                      "N plays this step   ENTER finishes the tree   H hides this", show.progress, on_blue)
+        elif now - handover < 5:
+            draw_hint(stage, hint_font, hud_font, "Your hands control the tree now", "H shows the gestures   B builds it again", None, on_blue)
         pygame.display.flip()
 
         frame_no += 1
